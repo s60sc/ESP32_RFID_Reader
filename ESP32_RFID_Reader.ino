@@ -8,30 +8,22 @@
 
 #include "appGlobals.h"
 
-static bool startedUp = false;
-
 void setup() {
-  logSetup();
-  // prep SD card storage and load saved user configuration
-  if (startStorage()) loadConfig();
-
-#ifdef DEV_ONLY
-  devSetup();
-#endif
-
-  // connect wifi or start config AP if router details not available
-  startNetwork();
-  if (startWebServer()) {
-    // start app services
-    prepI2C();
-    rfidSetup(); // setup rfid reader
-    checkMemory();
-    startedUp = true;
+  bool res = utilsStartup();
+  // start webserver
+  if (startNetwork()) {
+    if (res) {
+      // start app services
+      prepI2C();
+      appSetup(); // setup rfid reader
+      checkMemory();
+    }
   }
+  appSetupDone = checkAppReady();
   LOG_INF("=============== Total tasks: %u ===============\n", uxTaskGetNumberOfTasks());
 }
 
 void loop() {
-  if (startedUp) rfidRead();
+  if (appSetupDone) rfidRead();
   delay(50);
 }

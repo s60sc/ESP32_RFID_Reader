@@ -49,7 +49,7 @@ Subsequent updates to the application, or to the **/data** folder contents, can 
 
 ## Configuration
 
-The IO Extender web page has the following tabs:
+The RFID Reader web page has the following tabs:
 
 * **RFID**: Shows selected encoding type, Tag ID if read, encoding type selection, plus button to clear tag display.
 

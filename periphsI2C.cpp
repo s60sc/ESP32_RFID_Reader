@@ -5,13 +5,14 @@
 // PCF8591 ADC
 // BM*280 temperature, pressure, altitude for BMP280, + humidity for BME280
 // MPU6050 6 axis accel & gyro
-// MPU9250 9 axis accel & gyro & mag
+// MPU9250 (MPU6500 + AK8963) 9 axis accel & gyro & mag
+// VL53L1X TOF distance sensor
 // DS3231 RTC
 // LCD 1602 display 2*16 
 //
 // To enable a device, set the appropriate USE_* define in appGlobals.h
 //
-// s60sc 2023, 2024, 2025
+// s60sc 2023, 2024, 2025, 2026
 // incorporates contributions from rjsachse
 
 #include "appGlobals.h"
@@ -19,15 +20,24 @@
 #if INCLUDE_I2C
 
 #define SENSOR_TIMEOUT 100 // max time in ms to wait for sensor response
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#define I2C0_CLOCK_HZ 400000
+#else
+#define I2C0_CLOCK_HZ 100000
+#endif
+#define I2C1_CLOCK_HZ 400000
 
 #include <Wire.h>
 
 // define which pins to use for I2C bus in call to initializeI2C()
 // if pins not correctly defined for board, spurious results will occur
-int I2Csda = -1;
-int I2Cscl = -1;
+int I2C0sda = -1;
+int I2C0scl = -1;
+int I2C1sda = -1;
+int I2C1scl = -1;
 static byte I2CDATA[10]; // store I2C data received or to be sent 
-static int I2Cdevices = -1;
+static int I2C0devices = -1;
+static int I2C1devices = -1;
 static bool isShared = false;
   
 // I2C device names, indexed by address
@@ -35,112 +45,143 @@ static bool deviceStatus[128] = {false}; // whether device present
 static const char* clientName[128] = {
   "", "", "", "", "", "", "", "", "", "", "", "", "AK8963", "", "", "",
   "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "PY260",
-  "", "", "", "", "", "", "", "LCD1602", "", "", "", "", "", "", "", "",
+  "", "", "", "", "", "", "", "LCD1602", "", "VL531LX", "", "", "", "", "", "",
   "OV2640", "", "", "", "", "", "", "", "", "", "", "", "OV5640/SSD1306", "SSD1306", "", "",
   "", "", "", "", "", "", "", "", "PCF8591", "", "", "", "", "", "", "",
   "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
-  "OV2640", "OV2640", "", "", "", "", "", "", "MPUxx50/DS3231", "MPUxx50", "", "", "", "", "", "",
-  "", "", "", "", "", "", "BMx280", "BMx280", "OV5640", "OV5640", "", "", "", "", "", ""};
+  "OV2640", "OV2640", "", "", "", "", "", "", "MPUxxxx/DS3231", "MPUxxxx", "", "", "", "", "", "",
+  "", "", "", "", "", "", "MS5611/BMx280", "BMx280/MS5611", "OV5640", "OV5640", "", "", "", "", "", ""};
 
-static bool prepI2Cdevices();
-static void startPollTask();
+static void prepI2Cdevices();
 
 /********************* Generic I2C Utilities ***********************/
 
-static bool sendTransmission(int clientAddr, bool scanning) {
+static bool doTransmission(int clientAddr, bool scanning, int whichI2C = 0, TwoWire *thisWire = &Wire) {
   // common function used to send request to I2C device and determine outcome
-  byte result = Wire.endTransmission(true);
+  byte result = thisWire->endTransmission(true);
     /*1: data too long to fit in transmit buffer
       2: received NACK on transmit of address
       3: received NACK on transmit of data
       4: other error, e.g. switched off 
       5: i2c busy 
       8: unknown pcf8591 status */
-      
-  if (!scanning && result > 0) LOG_WRN("Client %s at 0x%02X with connection error: %d", clientName[clientAddr], clientAddr, result);
-  return (result == 0) ? true : false;
+  if (!scanning && result > 0) LOG_WRN("Client %s on I2C%d at addr 0x%02X with connection error: %d", 
+      clientName[clientAddr], whichI2C, clientAddr, result);
+  return result == 0;
 }
 
-static void scanI2C() {
+static void scanI2C(int whichI2C = 0, TwoWire *thisWire = &Wire) {
   // find details of any active I2C devices
-  LOG_INF("I2C device scanning");
-  for (byte address = 0; address < 127; address++) {
-    Wire.beginTransmission(address);
+  LOG_INF("I2C%d device scanning", whichI2C);
+  for (byte address = 1; address < 127; address++) {
+    thisWire->beginTransmission(address);
     // only report error if client device meant to be present
-    if (sendTransmission(address, true)) {
-      LOG_INF("I2C device %s present at address: 0x%02X", clientName[address], address);
-      I2Cdevices++;
+    if (doTransmission(address, true, whichI2C, thisWire)) {
+      LOG_INF("I2C device %s present on I2C%d at address: 0x%02X", clientName[address], whichI2C, address);
+      whichI2C ? I2C1devices++ : I2C0devices++;
       deviceStatus[address] = true;
     }
   }
-  LOG_INF("I2C devices found: %d", I2Cdevices);
+  LOG_INF("I2C%d devices found: %d", whichI2C, whichI2C ? I2C1devices : I2C0devices);
 }
 
-static bool getI2Cdata (uint8_t clientAddr, uint8_t controlByte, uint8_t numBytes) {
+static bool getI2Cdata(uint8_t clientAddr, uint8_t controlByte, uint8_t numBytes, int whichI2C = 0, TwoWire *thisWire = &Wire) {
   // send command to I2C client and receive response
   // clientAddr is the I2C address
   // controlByte is the control instruction
   // numBytes is number of bytes to request
-  Wire.beginTransmission(clientAddr); // select which client to use
-  Wire.write(controlByte); // send device command
-  if (sendTransmission(clientAddr, false)) {
+  thisWire->beginTransmission(clientAddr);  // select which client to use
+  thisWire->write(controlByte);             // send device command
+  if (doTransmission(clientAddr, true, whichI2C, thisWire)) {
     // get required number of bytes
-    Wire.requestFrom (clientAddr, numBytes);
-    for (int i=0; i<numBytes; i++) I2CDATA[i] = Wire.read();
-    return sendTransmission(clientAddr, false);
-  } 
-  return false; 
+    thisWire->requestFrom(clientAddr, numBytes);
+    thisWire->readBytes(I2CDATA, numBytes);
+    return doTransmission(clientAddr, false, whichI2C, thisWire);
+  }
+  return false;
 }
 
-static bool sendI2Cdata(int clientAddr, uint8_t controlByte, uint8_t numBytes) {
+static bool sendI2Cdata(int clientAddr, uint8_t controlByte, uint8_t numBytes, int whichI2C = 0, TwoWire *thisWire = &Wire) {
   // send data to I2C device
   // clientAddr is the I2C address
   // controlByte is the control instruction
   // numBytes is number of bytes to send
-  Wire.beginTransmission(clientAddr);
-  if (controlByte) Wire.write(controlByte);
-  for (int i=numBytes-1; i>=0; i--) Wire.write(I2CDATA[i]);
-  return sendTransmission(clientAddr, false);
+  thisWire->beginTransmission(clientAddr);
+  if (controlByte) thisWire->write(controlByte);
+  for (int i=numBytes-1; i>=0; i--) thisWire->write(I2CDATA[i]);
+  return doTransmission(clientAddr, false, whichI2C, thisWire);
 }
 
 bool shareI2C(int sdaShare, int sclShare) {
-  // apply given pins if bus to be shared 
+  // apply camera pin definitions if I2C0 to be shared with camera
   /* needs arduino-esp32 core v3.3.0 or higher */
-  if (I2Csda < 0) { 
+  if (I2C0sda < 0) { 
     // I2C bus shared with another peripheral, eg camera
-    I2Csda = sdaShare;
-    I2Cscl = sclShare;
+    I2C0sda = sdaShare;
+    I2C0scl = sclShare;
     isShared = true;
-    Wire.begin(I2Csda, I2Cscl); // Join I2C bus as master
+    Wire.begin(sdaShare, sclShare); // Join I2C bus as master
+    Wire.setClock(I2C0_CLOCK_HZ);
     LOG_INF("I2C bus shared with camera");
   }
   return isShared;
 }
 
-bool prepI2C() {
-  // start I2C port if not shared then prep I2C peripherals
-  if (I2Csda == I2Cscl) {
-    LOG_ALT("I2C pins not defined: %d", I2Csda);
+static bool setupI2C0() {
+  // start I2C0 port if not shared
+  if (I2C0sda == I2C0scl) {
+    LOG_WRN("I2C0 pins not defined: %d, %d", I2C0sda, I2C0scl);
     return false;
-  } 
-  // start I2C
-  if (!isShared) {
-    Wire.begin(I2Csda, I2Cscl); // Join I2C bus as master
-    //Wire.setClock(400000); // default 100kHz, max 400kHz
   }
-  LOG_INF("%sI2C initialised at %dkHz using pins SDA: %d, SCL: %d", isShared ? "Shared " : "", Wire.getClock() / 1000, I2Csda, I2Cscl);
-
-  I2Cdevices = 0;
-  scanI2C();
-  return prepI2Cdevices();
+  if (!isShared) {
+    Wire.begin(I2C0sda, I2C0scl);  // Join I2C bus as master
+    Wire.setClock(I2C0_CLOCK_HZ);  // default 100kHz, max 400kHz
+  }
+  LOG_INF("%sI2C0 initialised at %ldkHz using pins SDA: %d, SCL: %d", isShared ? "Shared " : "", 
+      Wire.getClock() / 1000, I2C0sda, I2C0scl);
+  I2C0devices = 0;
+  scanI2C(0, &Wire);
+  return I2C0devices > 0 ? true : false;
 }
+
+static bool setupI2C1() {
+  // start I2C1 port if not EXP32C3
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  return false;
+#else
+  // start I2C1 if pins defined
+  if (I2C1sda == I2C1scl) {
+    LOG_WRN("I2C1 pins not defined: %d, %d", I2C1sda, I2C1scl);
+    return false;
+  }
+  // I2C1 pins defined
+  Wire1.begin(I2C1sda, I2C1scl);  // Join I2C bus as master
+  Wire1.setClock(I2C1_CLOCK_HZ);  // default 100kHz, max 400kHz
+  LOG_INF("I2C1 initialised at %ldkHz using pins SDA: %d, SCL: %d", Wire.getClock() / 1000, I2C1sda, I2C1scl);
+  I2C1devices = 0;
+  scanI2C(1, &Wire1);
+  return I2C1devices > 0 ? true : false;
+#endif
+}
+
+bool prepI2C() {
+  if (!setupI2C0() && !setupI2C1()) {
+    LOG_WRN("No I2C devices available");
+    return false;
+  } else prepI2Cdevices();
+  return true;
+}
+
 
 /***************************************** OLED Display *************************************/
 
 #define SSD1306_BIaddr 0x3d // built in oled 
 #define SSD1306_Extaddr 0x3c // external oled (also address for OV5640
 #if USE_SSD1306
-#include "SSD1306Wire.h" // https://github.com/ThingPulse/esp8266-oled-ssd1306
+
+#if __has_include("../libraries/ESP8266_and_ESP32_OLED_driver_for_SSD1306_displays/src/SSD1306Wire.h")
+#include "SSD1306Wire.h"  // https://github.com/ThingPulse/esp8266-oled-ssd1306
+
 SSD1306Wire oledBI(SSD1306_BIaddr);
 SSD1306Wire oledExt(SSD1306_Extaddr);
 SSD1306Wire* thisOled;
@@ -206,7 +247,12 @@ void finalMsg(const char* finalTxt) {
     delay(2000); // keep tag displayed
   }
 }
+
+#else
+#error "Need to install ESP8266_and_ESP32_OLED_driver_for_SSD1306_displays library"
 #endif
+
+#endif // USE_SSD1306
 
 /*********************** PCF8591 ************************/
 
@@ -237,73 +283,300 @@ byte* getPCF8591() { // analog channels
 
 #define BMx280_Def 0x76 // BMX280 default address
 #define BMx280_Alt 0x77 // BMX280 alternative address
+static bool BMx280ok = false;
 
 #if USE_BMx280
-#define STD_PRESSURE 1013.25 // reference pressure in mB/hPa at sea level
+#define IS_POLLABLE
+
+#define BME_ID 0x60
+#define BMP_ID 0x58
+#define STD_PRESSURE 1013.25f // reference pressure in mB/hPa at sea level
 #define DEGREE_SYMBOL "\xC2\xB0"
 
-#include <BMx280I2C.h> // https://github.com/christandlg/BMx280MI
-BMx280I2C bmxDef(BMx280_Def); 
-BMx280I2C bmxAlt(BMx280_Alt);
-BMx280I2C* thisBmx;
+#if __has_include("../libraries/SparkFun_BME280/src/SparkFunBME280.h")
+#include <SparkFunBME280.h>
 
-static bool BMx280ok = false;
+static float BMx280[4] = {0};
 static bool isBME = false;
+static float pressureMSL = STD_PRESSURE;
+BME280 bmp;
+
+#define EXT_MSL_HOST "api.open-meteo.com"
+#define EXT_MSL_PATH "/v1/forecast?latitude=%0.6f&longitude=%0.6f&current=pressure_msl"
+
+static float getSeaLevelPressure() {
+  // Get Mean Sea Level pressure for given location
+  NetworkClient hclient;
+  char jsonVal[FILE_NAME_LEN] = "";
+  if (remoteServerConnect(hclient, EXT_MSL_HOST, HTTP_PORT, GETEXTMSL)) {
+    HTTPClient http;
+    int httpCode = HTTP_CODE_NOT_FOUND;
+    char extMslPath[100];
+    sprintf(extMslPath, EXT_MSL_PATH, latLon[0], latLon[1]);
+    if (http.begin(hclient, EXT_MSL_HOST, HTTP_PORT, extMslPath)) {
+      httpCode = http.GET();
+      if (httpCode == HTTP_CODE_OK) {
+        String payload = http.getString();
+        if (!getJsonValue(payload.c_str(), "pressure_msl", jsonVal, nullptr, 2)) LOG_WRN("'pressure_msl' field not present");
+      } else LOG_WRN("MSL pressure request failed, error: %s", http.errorToString(httpCode).c_str());    
+      http.end();
+    }
+    remoteServerClose(hclient);
+  }
+  return jsonVal[0] ? atof(jsonVal) : STD_PRESSURE; // in hPa / mbars
+}
 
 static bool setupBMx() {
   // setup BMx280 if available
   if (!BMx280ok) {
     BMx280ok = true;
-    if (deviceStatus[BMx280_Def]) thisBmx = &bmxDef;
-    else if (deviceStatus[BMx280_Alt]) thisBmx = &bmxAlt;
+    int bmpAddr = 0;
+    if (deviceStatus[BMx280_Def]) bmpAddr = BMx280_Def;
+    else if (deviceStatus[BMx280_Alt]) bmpAddr = BMx280_Alt;
     else BMx280ok = false;
     if (BMx280ok) {
-      BMx280ok = thisBmx->begin();
+      bmp.setI2CAddress(bmpAddr);
+      BMx280ok = bmp.beginI2C(Wire);
       if (BMx280ok) {
-        isBME = thisBmx->isBME280();
-        thisBmx->resetToDefaults();
-        thisBmx->writeOversamplingPressure(BMx280MI::OSRS_P_x16);
-        thisBmx->writeOversamplingTemperature(BMx280MI::OSRS_T_x16);
-        if (isBME) thisBmx->writeOversamplingHumidity(BMx280MI::OSRS_H_x16);
-        thisBmx->measure();
+        uint8_t chipID = bmp.begin();  // frig to get chip id
+        if (chipID == BME_ID) isBME = true;
+        else if (chipID != BMP_ID) BMx280ok = false;
+        if (BMx280ok) {
+          // apply settings
+          bmp.setFilter(1);              // 0 to 4 is valid. Increase if more prop wash reduction needed
+          bmp.setStandbyTime(0);         // 0.5ms
+          bmp.setTempOverSample(1);      // 0 to 16 are valid. 0 disables temp sensing.
+          bmp.setPressureOverSample(4);  // 0 to 16 are valid. 0 disables pressure sensing.
+          if (isBME) bmp.setHumidityOverSample(1);
+          bmp.setMode(MODE_NORMAL);  //MODE_SLEEP, MODE_FORCED, MODE_NORMAL is valid.
+          pressureMSL = getSeaLevelPressure();
+          bmp.setReferencePressure(pressureMSL * 100.0);
+          LOG_INF("BM%c280 settings complete, local MSL pressure %0.1fhPa @ Lat %0.6f / Lon %0.6f",
+                        isBME ? 'E' : 'P', pressureMSL, latLon[0], latLon[1]);
+        } else LOG_WRN("Unknown BMx280 chip id 0x%02X", chipID);
       }
     }
-    if (!BMx280ok) LOG_WRN("BMx280 not available");
-  } 
+    if (!BMx280ok) LOG_WRN("BM%c280 not available - check wiring", isBME ? 'E' : 'P');
+  }
   return BMx280ok;
 }
 
-float* getBMx280() { 
-  // get and return pressure, temperature, altitude, humidity
-  static float BMx280[4] = {0};
+float* updateBMx280() {
+  // get and store pressure, temperature, altitude, humidity
   if (BMx280ok) {
-    thisBmx->measure();
-    uint32_t bmxWait = millis();
-    while(!thisBmx->hasValue() && millis() - bmxWait < SENSOR_TIMEOUT) delay(10);
-    if (thisBmx->hasValue()) {
-      // PSI = pascals * 0.000145
-      // ambient temperature (but affected by chip heating)
-      BMx280[0] = thisBmx->getTemperature(); // celsius 
-      BMx280[1] = thisBmx->getPressure() * 0.01;  // pascals to mB/hPa
-      BMx280[2] = 44330.0 * (1.0 - pow(BMx280[1] / STD_PRESSURE, 1.0 / 5.255)); // altitude in meters
-      if (isBME) BMx280[3] = thisBmx->getHumidity(); // % relative humidity
-    }
+    BMx280[0] = bmp.readTempC();                     // celsius
+    BMx280[1] = bmp.readFloatPressure() / 100.0f;     // hPa / mb
+    BMx280[2] = bmp.readFloatAltitudeMeters();       // altitude in meters
+    if (isBME) BMx280[3] = bmp.readFloatHumidity();  // % relative humidity
   }
+  return BMx280;
+}
+
+float* getBMx280() {
   return BMx280;
 }
 
 bool identifyBMx() {
   return isBME;
 }
-#endif
+
+#else
+#error "Need to install SparkFun_BME280 library"
+#endif // __has_include
+
+#endif // USE_BMx280
+
 
 /**************************** MPU6050 / MPU9250 ******************************/
-static float mpuData[4] = {0};
 
-#define MPUxx50_HIGH 0x69 // MPU6050 / MPU9250 I2C address if AD0 pulled high
-#define MPUxx50_LOW 0x68  // MPU6050 / MPU9250 I2C address if AD0 grounded
+#define MPUxxxx_HIGH 0x69 // MPU6050 / MPU9250 I2C address if AD0 pulled high
+#define MPUxxxx_LOW 0x68  // MPU6050 / MPU9250 I2C address if AD0 grounded
+static bool MPU9250ok = false;
+static bool MPU6050ok = false;
 
-#if USE_MPU6050
+#if USE_MPU
+#define IS_POLLABLE
+
+// MPU model identifiers
+#define MPU9250_ID 0x71
+#define MPU9255_ID 0x73
+#define MPU6500_ID 0x70
+#define MPU6050_ID 0x68
+#define WHOAMI_REG 0x75
+
+static float mpuData[11] = {0};
+static char mpuModel[10] = "Unknown";
+static bool haveMag = false;
+static uint8_t MPUaddr;
+
+/********************************* MPU9250 ********************************/
+
+/*
+MPU9250 on GY-91
+VIN: Voltage Supply Pin for > 3V3, if not used can be connected to pull high SDO/SAO or CSB
+3V3: 3.3v Regulator output / or 3V3 input
+GND: 0V Power Supply
+SCL: I2C Clock 
+SDA: I2C Data 
+SDO/SAO: I2C Address selection MPU9250, pull high for Alt addr
+NCS: n/a
+CSB: I2C Address selection BMP280, pull high for Alt addr
+*/
+
+#if __has_include("../libraries/MPU9250_WE/src/MPU9250_WE.h")
+#include <MPU9250_WE.h>
+#define USE_MPU9250
+
+MPU9250_WE mpuLo_0 = MPU9250_WE(&Wire, MPUxxxx_LOW);
+MPU9250_WE mpuHi_0 = MPU9250_WE(&Wire, MPUxxxx_HIGH);
+#if !defined(CONFIG_IDF_TARGET_ESP32C3)
+MPU9250_WE mpuLo_1 = MPU9250_WE(&Wire1, MPUxxxx_LOW);
+MPU9250_WE mpuHi_1 = MPU9250_WE(&Wire1, MPUxxxx_HIGH);
+#endif
+MPU9250_WE *mpu;
+
+// accel axis orientation on GY-91:
+// - X : short side (pitch)
+// - Y : long side (roll)
+// - Z : up (yaw from true N)
+// Note internal AK8963 magnetometer is at address 0x0C
+#define LOCAL_MAG_DECLINATION 0.0f // can manually set instead of web update
+#define EXT_MAG_HOST "geomag.bgs.ac.uk"
+#define EXT_MAG_PATH "/web_service/GMModels/wmm/2025/?latitude=%0.6f&longitude=%0.6f&format=json"
+static float magDecl = LOCAL_MAG_DECLINATION;
+
+static float getMagneticDeclination() {
+  // Get Magnetic Declination for given location to magnetic compass correct for True North
+  NetworkClient hclient;
+  char jsonVal[FILE_NAME_LEN] = "";
+  float sign = 1.0f;
+  float angle = 0.0f;
+  if (remoteServerConnect(hclient, EXT_MAG_HOST, HTTP_PORT, GETEXTMAG)) {
+    HTTPClient http;
+    int httpCode = HTTP_CODE_NOT_FOUND;
+    char extMagPath[100];
+    sprintf(extMagPath, EXT_MAG_PATH, latLon[0], latLon[1]);
+    if (http.begin(hclient, EXT_MAG_HOST, HTTP_PORT, extMagPath)) {
+      httpCode = http.GET();
+      if (httpCode == HTTP_CODE_OK) {
+        String payload = http.getString();
+        if (getJsonValue(payload.c_str(), "declination", jsonVal, "value")) {
+          angle = atof(jsonVal);
+          if (getJsonValue(payload.c_str(), "declination", jsonVal, "units")) {
+            if (strstr(jsonVal, "west")) sign = -1.0f;
+          }
+        } else LOG_WRN("'declination' field not present");
+      } else LOG_WRN("Magnetic declination request failed, error: %s", http.errorToString(httpCode).c_str());    
+      http.end();
+    }
+    remoteServerClose(hclient);
+  }
+  return jsonVal[0] ? sign * angle : LOCAL_MAG_DECLINATION; // in degrees
+}
+
+static float m00, m01, m10, m11;   // vehicle x = m00*sx + m01*sy, vehicle y = m10*sx + m11*sy
+
+#ifdef GY91_ORIENTATION
+void setGY91orientation() {
+  // direction Gy-91 MPU9250 X axis is facing relative to host forward motion
+  switch (GY91_ORIENTATION) {
+    case 0: m00 = 1; m01 = 0; m10 = 0; m11 = 1; break; // forward 
+    case 1: m00 = 0; m01 = -1; m10 = 1; m11 = 0; break; // right
+    case 2: m00 = -1; m01 = 0; m10 = 0; m11= -1; break; // rear
+    case 3: m00 = 0; m01 = 1; m10 = -1; m11 = 0; break; // left
+  }
+}
+#endif
+
+static inline float fastAtan2(float y, float x) {   
+  // error under 0.1 deg
+  float ax = fabsf(x), ay = fabsf(y);
+  float mx = fmaxf(ax, ay), mn = fminf(ax, ay);
+  if (mx == 0.0f) return 0.0f;
+  float a = mn / mx, s = a * a;
+  float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+  if (ay > ax) r = 1.57079637f - r;
+  if (x < 0.0f) r = 3.14159274f - r;
+  return (y < 0.0f) ? -r : r;
+}
+
+float* updateMPU9250data() {
+  // get data from MPU9250 and return as array
+  if (MPU9250ok) {
+    xyzFloat s = mpu->getGValues();
+    xyzFloat sg = mpu->getGyrValues();
+
+    float ax = m00*s.x + m01*s.y;
+    float ay = m10*s.x + m11*s.y;
+    float az = s.z;
+    float gx = m00*sg.x + m01*sg.y;
+    float gy = m10*sg.x + m11*sg.y;
+    float gz = sg.z;
+    float yz2 = ay*ay + az*az;
+
+    mpuData[0] = fastAtan2(-ax, sqrtf(yz2)) * RAD_TO_DEG;  // pitch
+    mpuData[1] = fastAtan2(ay, az) * RAD_TO_DEG;  // roll
+    mpuData[3] = mpu->getTemperature();
+    mpuData[4] = gx;  
+    mpuData[5] = gy;  
+    mpuData[6] = gz;
+    mpuData[7] = ax;  
+    mpuData[8] = ay;  
+    mpuData[9] = az;
+    mpuData[10] = sqrtf(yz2 + ax*ax); // resultantG(a);
+#if !INCLUDE_DRONE
+    xyzFloat m = mpu->getMagValues();
+    // Assumes X = East, Y = North, Z = vertical and device level (not tilted)
+    const float degrees = atan2(m.x, m.y) * 180 / PI;
+    mpuData[2] = magDecl + fmod(fmod(degrees, 360.0f) + 360.0f, 360.0f); // compass north
+#endif
+  }
+  return mpuData;
+}
+
+static bool setupMPU9250(int whichI2c = 0) {
+  if (!MPU9250ok) {
+    if (whichI2c == 0) mpu = (MPUaddr) == MPUxxxx_HIGH ? &mpuHi_0 : &mpuLo_0; // default 12C0
+#if !defined(CONFIG_IDF_TARGET_ESP32C3)
+    else mpu = (MPUaddr) == MPUxxxx_HIGH ? &mpuHi_1 : &mpuLo_1; // I2C1
+#endif
+    if (mpu->init()) {
+      delay(1000);  // calibration period - drone needs to be level and still
+      mpu->autoOffsets();
+      mpu->enableGyrDLPF();
+      mpu->setGyrDLPF(MPU9250_DLPF_2);           // 92Hz filter bandwidth
+      mpu->setGyrRange(MPU9250_GYRO_RANGE_500);  // 500 deg/sec
+      mpu->enableAccDLPF(true);
+      mpu->setAccDLPF(MPU9250_DLPF_4);         // 20Hz filter bandwidth
+      mpu->setAccRange(MPU9250_ACC_RANGE_4G);  // low speed drone
+      mpu->setSampleRateDivider(4);            // 250Hz output rate
+#if !INCLUDE_DRONE
+      // prep magnetometer
+      magDecl = getMagneticDeclination();
+      if (mpu->initMagnetometer()) {
+        mpu->setMagOpMode(AK8963_CONT_MODE_8HZ);  // continuous at 8Hz
+
+        LOG_INF("MPU magnetometer calibrated, local magnetic declination %0.3f° @ Lat %0.6f / Lon %0.6f", magDecl, latLon[0], latLon[1]);
+      } else haveMag = false;
+#endif
+      MPU9250ok = true;
+      LOG_INF("%s calibrated and settings applied", mpuModel);
+    } else LOG_WRN("%s not available - check wiring", mpuModel);
+  } 
+  return MPU9250ok;
+}
+
+#else
+#error "Need to install MPU9250 library"
+#endif // __has_include
+
+#ifndef USE_MPU9250
+static bool setupMPU9250(int whichI2C) {return false;} // dummy
+#endif
+
+/********************************* MPU6050 ********************************/
+
+// For simple use as a motion sensor or tilt angle the MPU6050 accelerometer can be used without a library
 // MPU6050 definitions - not gyroscope
 #define SENS_2G (32768.0/2.0) // divider for 2G sensitivity reading
 #define ACCEL_BYTES 6 // 2 bytes per axis
@@ -312,38 +585,28 @@ static float mpuData[4] = {0};
 #define ACCEL_XOUT_H 0x3B
 #define PWR_MGMT_1 0x6B
 
-static uint8_t MPU6050addr;
-static bool MPU6050ok = false;
-
 bool sleepMPU6050(bool doSleep) {
   // power down or wake up MPU6050 
   I2CDATA[0] = doSleep ? 0x40 : 0x01;
   // PWR_MGMT_1 register set to sleep
-  return sendI2Cdata(MPU6050addr, PWR_MGMT_1, 1);
+  return sendI2Cdata(MPUaddr, PWR_MGMT_1, 1);
 }
 
 static bool setupMPU6050() {
   if (!MPU6050ok) {
-    MPU6050ok = true;
-    if (deviceStatus[MPUxx50_HIGH]) MPU6050addr = MPUxx50_HIGH;
-    else if (deviceStatus[MPUxx50_LOW]) MPU6050addr = MPUxx50_LOW;
-    else MPU6050ok = false;
-    if (MPU6050ok) {
-      // set full range
-      I2CDATA[0] = 0x00; 
-      MPU6050ok = sendI2Cdata(MPU6050addr, CONFIG, 1);
-      // wakeup the sensor 
-      if (MPU6050ok) sleepMPU6050(false);
-    } 
-    if (!MPU6050ok) LOG_WRN("MPU6050 6 axis not available");
-  }
+    // set full range
+    I2CDATA[0] = 0x00; 
+    MPU6050ok = sendI2Cdata(MPUaddr, CONFIG, 1);
+    // wakeup the sensor 
+    if (MPU6050ok) MPU6050ok = sleepMPU6050(false);
+  } 
   return MPU6050ok;
 }
 
-static void getMPU6050() {
-  // get data from MPU6050 and return as array
+static void updateMPU6050data() {
+  // get data from MPU6050 and store in array
   if (MPU6050ok) {
-    if (getI2Cdata(MPU6050addr, ACCEL_XOUT_H, ACCEL_BYTES+2)) { 
+    if (getI2Cdata(MPUaddr, ACCEL_XOUT_H, ACCEL_BYTES+2)) { 
       // read 3 axis accelerometer & temperature
       int16_t raw[4]; // X, Y, Z, Temp
       float axes[4];
@@ -355,112 +618,124 @@ static void getMPU6050() {
       LOG_VRB("gXYZ should be close to 1, is: %0.2f", gXYZ);
       // pitch in degrees - X axis
       float ratio = axes[0] / gXYZ;
-      mpuData[0] = (float)((ratio < 0.5) ? 90-fabs(asin(ratio)*RAD_TO_DEG) : fabs(acos(ratio)*RAD_TO_DEG));
+      mpuData[0] = (float)((ratio < 0.5) ? 90-fabsf(asin(ratio)*RAD_TO_DEG) : fabsf(acos(ratio)*RAD_TO_DEG));
       // roll in degrees - Y axis 
       ratio = axes[1] / gXYZ;
-      mpuData[1] = (float)((ratio < 0.5) ? 90-fabs(asin(ratio)*RAD_TO_DEG) : fabs(acos(ratio)*RAD_TO_DEG));
+      mpuData[1] = (float)((ratio < 0.5) ? 90-fabsf(asin(ratio)*RAD_TO_DEG) : fabsf(acos(ratio)*RAD_TO_DEG));
       // yaw in degrees - Z axis (inaccurate as gravity is constant)
       ratio = axes[2] / gXYZ;
-      mpuData[2] = (float)((ratio < 0.5) ? 90-fabs(asin(ratio)*RAD_TO_DEG) : fabs(acos(ratio)*RAD_TO_DEG));
+      mpuData[2] = (float)((ratio < 0.5) ? 90-fabsf(asin(ratio)*RAD_TO_DEG) : fabsf(acos(ratio)*RAD_TO_DEG));
       // temperature in degrees celsius
       mpuData[3] = ((float)raw[3] / 340.0) + 36.53; 
     }
   }
 }
+
+/********************************* MPU common ********************************/
+
+static bool setupMPU(int whichI2C = 0) {
+  // identify MPU model
+  bool MPUok = true;
+  if (deviceStatus[MPUxxxx_HIGH]) MPUaddr = MPUxxxx_HIGH;
+  else if (deviceStatus[MPUxxxx_LOW]) MPUaddr = MPUxxxx_LOW;
+  else MPUok = false;
+  if (MPUok) {
+    if (whichI2C == 0) MPUok = getI2Cdata(MPUaddr, WHOAMI_REG, 1);
+#if !defined(CONFIG_IDF_TARGET_ESP32C3)
+    if (whichI2C == 0) MPUok = getI2Cdata(MPUaddr, WHOAMI_REG, 1, 1, &Wire1);
 #endif
-
-/*------------------------------------------------------------------*/
-
-/*
-MPU9250 on GY-91
-VIN: Voltage Supply Pin
-3V3: 3.3v Regulator output
-GND: 0V Power Supply
-SCL: I2C Clock 
-SDA: I2C Data 
-SDO/SAO: I2C Address selection MPU9250
-NCS: n/a
-CSB: I2C Address selection BMP280
-*/
-#if USE_MPU9250
-#include "MPU9250.h" // https://github.com/hideakitai/MPU9250
-// accel axis orientation on GY-91:
-// - X : short side (pitch)
-// - Y : long side (roll)
-// - Z : up (yaw from true N)
-// Note internal AK8963 magnetometer is at address 0x0C
-#define LOCAL_MAG_DECLINATION (4 + 56/60)  // see https://www.magnetic-declination.com/ for local value
-
-static MPU9250 mpu9250;
-static uint8_t MPU9250addr;
-static bool MPU9250ok = false;
-
-static bool setupMPU9250() {
-  if (!MPU9250ok) {
-    MPU9250ok = true;
-    if (deviceStatus[MPUxx50_HIGH]) MPU9250addr = MPUxx50_HIGH;
-    else if (deviceStatus[MPUxx50_LOW]) MPU9250addr = MPUxx50_LOW;
-    else MPU9250ok = false;
-    if (MPU9250ok) {
-      if (mpu9250.setup(MPU9250addr)) {
-        mpu9250.setMagneticDeclination(LOCAL_MAG_DECLINATION);
-        mpu9250.selectFilter(QuatFilterSel::MADGWICK);
-        mpu9250.setFilterIterations(15);
-        LOG_INF("MPU9250 calibrating, leave still");
-        mpu9250.calibrateAccelGyro();
-  //    LOG_INF("Move MPU9250 in a figure of eight until done");
-  //    delay(2000);
-  //    mpu9250.calibrateMag();
-      } else MPU9250ok = false;
-    } 
-    if (!MPU9250ok) LOG_WRN("MPU9250 9 axis not available");
-  }
-  return MPU9250ok;
-}
-
-static void getMPU9250() {
-  // get data from MPU9250 and return as array
-  // only some functions obtained
-  if (MPU9250ok) {
-    uint32_t mpuWait = millis();
-    while (!mpu9250.update() && millis() - mpuWait < SENSOR_TIMEOUT) delay(10);
-    if (mpu9250.update()) {
-      // read 3 axis accelerometer & temperature
-      // angle in degrees using airplane coordinate standard
-      mpuData[0] = mpu9250.getPitch(); // X
-      mpuData[1] = mpu9250.getRoll();  // Y
-      mpuData[2] = mpu9250.getYaw();   // Z
-      mpuData[3] = mpu9250.getTemperature(); // celsius
+    if (MPUok) {
+      // determine IMU model using whoami register
+      byte iData = I2CDATA[0];
+      if (iData == MPU6050_ID) strcpy(mpuModel, "MPU6050");
+      if (iData == MPU6500_ID) strcpy(mpuModel, "MPU6520");
+      if (iData == MPU9250_ID) {
+        strcpy(mpuModel, "MPU9250");
+        haveMag = true;
+      }
+      if (iData == MPU9255_ID) {
+        strcpy(mpuModel, "MPU9255");
+        haveMag = true;
+      }
     }
-  }
+    MPUok = haveMag ? setupMPU9250(whichI2C) : setupMPU6050();
+    if (MPUok) LOG_INF("%s available", mpuModel);
+    else LOG_WRN("%s not available", mpuModel);
+  } else LOG_WRN("MPU not found on I2C%d - check wiring", whichI2C);
+  return MPUok;
 }
-#endif
 
 float* getMPUdata() {
-#if USE_MPU6050
-  getMPU6050();
-#endif
-#if USE_MPU9250
-  getMPU9250();
-#endif
   return mpuData;
 }
+
+bool identifyMPU(char* _mpuModel) {
+  strcpy(_mpuModel, mpuModel);
+  return haveMag;
+}
+
+#endif // USE_MPU
+
+/********************************* VL53L1X TOF ************************************/
+
+#define TOF_ADDR 0x29
+
+#if USE_VL53L1X
+
+#if __has_include("../libraries/SparkFun_VL53L1X_4m_Laser_Distance_Sensor/src/SparkFun_VL53L1X.h")
+#include <SparkFun_VL53L1X.h>
+
+SFEVL53L1X tof[2];
+static bool tofOK[2] = {false, false};
+
+static bool setupTOF(uint8_t whichI2C = 0) {
+  if (deviceStatus[TOF_ADDR]) {
+    if (whichI2C == 0) tofOK[0] = tof[0].begin(Wire);
+    else tofOK[1] = tof[1].begin(Wire1);
+    tofOK[whichI2C] = !tofOK[whichI2C]; // as return of 0 is good
+    if (tofOK[whichI2C]) {
+      tof[whichI2C].setDistanceModeLong();
+      tof[whichI2C].setTimingBudgetInMs(33);        // ~33 ms per measurement
+      tof[whichI2C].setIntermeasurementPeriod(33);  // must be >= timing budget
+      tof[whichI2C].startRanging();                 // begin continuous ranging
+    }
+  }
+  if (!tofOK[whichI2C]) LOG_WRN("VL53L1X on I2C%d not found - check wiring", whichI2C);
+  return tofOK[whichI2C];
+}
+
+uint16_t getTofData(uint8_t whichI2C) {
+  static uint16_t rangeMm = 0;
+  if (tofOK[whichI2C]) {
+    if (tof[whichI2C].checkForDataReady()) {
+      rangeMm = tof[whichI2C].getDistance();
+      tof[whichI2C].clearInterrupt(); // required after each read to trigger the next measurement
+    }
+  } else rangeMm = 0; // flags as not available
+  return rangeMm; // previous reading used if new one not received
+}
+
+#else
+#error "Need to install SparkFun_VL53L1X_4m_Laser_Distance_Sensor library"
+#endif
+
+#endif  // USE_VL53L1X
+
 
 /********************************* DS3231 RTC ************************************/
 
 #define DS3231_RTC 0x68 // real time clock (address may conflict with MPU6050)
 #if USE_DS3231
 #include "driver/rtc_io.h"
+#if __has_include("../libraries/Rtc_by_Makuna/src/RtcDS3231.h")
 #include <RtcDS3231.h> // https://github.com/Makuna/Rtc/wiki
-RtcDS3231<TwoWire> Rtc(Wire);
 
+RtcDS3231<TwoWire> Rtc(Wire);
 static bool DS3231ok = false;
-static volatile bool RTCalarmFlag = false;
+static std::atomic<bool> RTCalarmFlag = false;
 
 static void IRAM_ATTR RTCalarmISR() {
-  BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-  RTCalarmFlag = true;
-  if (xHigherPriorityTaskWoken == pdTRUE) portYIELD_FROM_ISR();
+  RTCalarmFlag.store(true, std::memory_order_relaxed);
 }
 
 static bool setupRTC() {
@@ -472,7 +747,7 @@ static bool setupRTC() {
   // DS3231 SQW --> Alarm Interrupt Pin - needs pullup
 
   // set the interrupt pin to input mode with pullup
-  static bool SQWpin = -1; // needs to be config item
+  static int SQWpin = -1; // needs to be config item
   if (!DS3231ok) {
     if (deviceStatus[DS3231_RTC]) {
       pinMode(SQWpin, INPUT_PULLUP);
@@ -521,8 +796,9 @@ void setRTCintervalAlarm(int alarmHour, int alarmMin) {
   // occurs on 30 secs mark to avoid clash with setRTCrolloverAlarm()
   // args are hours and mins to occur after current time
   if (DS3231ok) {
-    int nextHour = cycleRange(Rtc.GetDateTime().Hour()+alarmHour, 0, 23);
-    int nextMin = cycleRange(Rtc.GetDateTime().Minute()+alarmMin, 0, 59);
+    int totalMins = Rtc.GetDateTime().Minute() + alarmMin;
+    int nextMin   = totalMins % 60;
+    int nextHour  = cycleRange(Rtc.GetDateTime().Hour() + alarmHour + totalMins / 60, 0, 23);
     DS3231AlarmOne alarm1(0, nextHour, nextMin, 30, DS3231AlarmOneControl_HoursMinutesSecondsMatch);
     Rtc.SetAlarmOne(alarm1);
   }
@@ -561,8 +837,7 @@ int RTCalarmed() {
   // check if RTC alarm occurred and return alarm number
   int wasAlarmed = 0;
   if (DS3231ok) {
-    if (RTCalarmFlag) { 
-      RTCalarmFlag = false; // reset the flag
+    if (RTCalarmFlag.exchange(false, std::memory_order_relaxed)) {
       DS3231AlarmFlag flag = Rtc.LatchAlarmsTriggeredFlags(); // which alarms triggered and reset for next
       if (flag & DS3231AlarmFlag_Alarm1) wasAlarmed = 1; 
       if (flag & DS3231AlarmFlag_Alarm2) wasAlarmed = 2;
@@ -589,8 +864,12 @@ void RTCdatetime(char* datestring, int datestringLen) {
       dt.Day(), dt.Month(), dt.Year(), dt.Hour(), dt.Minute(), dt.Second());
   }
 }
+
+#else
+#error "Need to install Rtc_by_Makuna library"
 #endif
 
+#endif // USE_DS3231
 
 /**************************** LCD1602 ******************************/
 // I2C LCD display: 2 lines, 16 cols 
@@ -740,14 +1019,15 @@ static bool setupLCD1602() {
 
 void lcdPrint(const char* str) {
   // write string to lcd
-	for (int i=0; i<strlen(str); i++) lcdSend((uint8_t)str[i], Rs);
+  int len = strlen(str);
+  for (int i=0; i<len; i++) lcdSend((uint8_t)str[i], Rs);
 }
 
 void lcdSetCursorPos(uint8_t row, uint8_t col) {
   // set row and col of cursor position
 	int row_offsets[] = {0x00, 0x40, 0x14, 0x54}; 
-  if (row > NUM_ROWS) row = NUM_ROWS - 1;
-  if (col > NUM_COLS) col = NUM_COLS - 1;
+  if (row >= NUM_ROWS) row = NUM_ROWS - 1;
+  if (col >= NUM_COLS) col = NUM_COLS - 1;
 	lcdSend(LCD_SETDDRAMADDR | (col + row_offsets[row]));
 }
 
@@ -807,62 +1087,28 @@ void lcdWriteCustom(uint8_t charLoc) {
   if (charLoc > 7) LOG_WRN("custom char number %u out of range", charLoc);
   else lcdSend(charLoc, Rs);
 }
-#endif
 
-/**************************** Setup ******************************/
+#endif // USE_LCD1602
 
-bool checkI2Cdevice(const char* devName) {
-  // get current device status
-  if (!strcmp(devName, "SSD1306")) return deviceStatus[SSD1306_BIaddr] || deviceStatus[SSD1306_Extaddr] ? true : false;
-  if (!strcmp(devName, "PCF8591")) return deviceStatus[PCF8591addr];
-  if (!strcmp(devName, "BMx280")) return deviceStatus[BMx280_Def] || deviceStatus[BMx280_Alt] ? true : false;
-  if (!strcmp(devName, "MPU6050")) return deviceStatus[MPUxx50_HIGH] || deviceStatus[MPUxx50_LOW]  ? true : false;
-  if (!strcmp(devName, "MPU9250")) return deviceStatus[MPUxx50_HIGH] || deviceStatus[MPUxx50_LOW]  ? true : false;
-  if (!strcmp(devName, "DS3231")) return deviceStatus[DS3231_RTC];
-  if (!strcmp(devName, "LCD1602")) return deviceStatus[LCD1602];
-  LOG_WRN("Device name %s not recognised", devName);
-  return false;
-}
 
-static bool prepI2Cdevices() {
-  // setup available I2C devices 
-  if (I2Cdevices == 0) LOG_WRN("No I2C devices connected");
-  else {
-#if USE_SSD1306
-    setupOled();
-#endif
-#if USE_BMx280
-    setupBMx();
-#endif
-#if USE_MPU6050
-    setupMPU6050();
-#endif
-#if USE_MPU9250
-    setupMPU9250();
-#endif
-#ifdef ISCAM
-    if (accelUse) startPollTask();
-#endif
-#if USE_DS3231
-    setupRTC();
-#endif
-#if USE_LCD1602
-    setupLCD1602();
-#endif
-    return true;
-  }
-  return false;
-}
+/************** Poll devices for data ***************/
 
-/************** Poll accelerometers for motion ***************/
-
-// used by MJPEG2SD app
-#ifdef ISCAM
-
-static TaskHandle_t sensorPollHandle = NULL;
 bool accelUse = false;
 int accelDeg = 2;
+
 static bool haveMovement = false;
+
+bool checkAccelMove() {
+  return haveMovement;
+}
+
+#if !INCLUDE_DRONE // drone uses its own loop in camDrone.cpp
+#ifdef IS_POLLABLE
+
+static TaskHandle_t sensorPollHandle = NULL;
+static int pollInterval = 1; // polling interval in secs
+
+#if USE_MPU && defined(ISCAM)
 
 static void getAccelMove() {
   // determine if sufficient accelerometer movement has occurred
@@ -877,23 +1123,84 @@ static void getAccelMove() {
   if (currMove > accelDeg) haveMovement = true;
 }
 
-bool checkAccelMove() {
-  return haveMovement;
-}
+#endif // ISCAM
 
 static void sensorPollTask(void* p) {
+  uint32_t sampleInterval = 1000 * (pollInterval < 1 ? 1 : pollInterval);
   while (true) {
-    getMPUdata();
-    getAccelMove();
-    delay(1000);
+    uint32_t startTime = millis();
+#if USE_MPU
+ #ifdef USE_MPU9250
+    if (MPU9250ok) updateMPU9250data();
+ #endif
+    if (MPU6050ok) updateMPU6050data();
+  #ifdef ISCAM
+    if (accelUse) getAccelMove();
+  #endif
+#endif
+#if USE_BMx280
+    if (BMx280ok) updateBMx280();
+#endif
+    // wait for next collection interval
+    uint32_t elapsedTime = millis() - startTime;
+    if (elapsedTime < sampleInterval) vTaskDelay(pdMS_TO_TICKS(sampleInterval - elapsedTime));
   }
 }
 
 static void startPollTask() {
   // poll input sensors for data
-  if (sensorPollHandle == NULL) xTaskCreateWithCaps(sensorPollTask, "sensorPollTask", SENSOR_STACK_SIZE, NULL, SENSOR_PRI, &sensorPollHandle, HEAP_MEM); 
+#if USE_TELEM
+  pollInterval = srtInterval;
+#endif
+  if (sensorPollHandle == NULL) xTaskCreateWithCaps(sensorPollTask, "sensorPollTask", SENSOR_STACK_SIZE, NULL, SENSOR_PRI, &sensorPollHandle, STACK_MEM); 
 }
 
-#endif // ISCAM
+#endif  // IS_POLLABLE
+
+#endif // !INCLUDE_DRONE
+
+/**************************** Setup ******************************/
+
+bool checkI2Cdevice(const char* devName) {
+  // get current device status
+  if (!strcmp(devName, "SSD1306")) return deviceStatus[SSD1306_BIaddr] || deviceStatus[SSD1306_Extaddr] ? true : false;
+  if (!strcmp(devName, "PCF8591")) return deviceStatus[PCF8591addr];
+  if (!strcmp(devName, "BMx280")) return deviceStatus[BMx280_Def] || deviceStatus[BMx280_Alt] ? true : false;
+  if (!strcmp(devName, "MPUxxxx")) return deviceStatus[MPUxxxx_HIGH] || deviceStatus[MPUxxxx_LOW]  ? true : false;
+  if (!strcmp(devName, "DS3231")) return deviceStatus[DS3231_RTC];
+  if (!strcmp(devName, "LCD1602")) return deviceStatus[LCD1602];
+  if (!strcmp(devName, "VL53L1X")) return deviceStatus[TOF_ADDR];
+  LOG_WRN("Device name %s not recognised", devName);
+  return false;
+}
+
+static void prepI2Cdevices() {
+  // setup available I2C devices 
+#if USE_SSD1306
+  setupOled();
+#endif
+#if USE_BMx280
+  setupBMx();
+#endif
+#if USE_VL53L1X
+ #if USE_DRONE && !defined(AUXILIARY)
+  setupTOF(1);
+ #else
+  setupTOF(0);
+ #endif
+#endif
+#if USE_MPU
+  setupMPU();
+#endif
+#if USE_DS3231
+  setupRTC();
+#endif
+#if USE_LCD1602
+  setupLCD1602();
+#endif
+#if !INCLUDE_DRONE && defined(IS_POLLABLE)
+  startPollTask();
+#endif
+}
 
 #endif // INCLUDE_I2C

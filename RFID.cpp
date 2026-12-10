@@ -145,7 +145,7 @@ static bool parseBitBufferEM(uint8_t currIndex) {
   // Bit currIndex in bitBuffer is the 9th and final header bit (index 8).
   // Verify that bit 64 is 0 (stop bit, index 63))
   uint32_t offset = currIndex - 8; // How many bits were skipped before the header started (ie index of first header bit)
-  LOG_VRB("%s header start at: %d", codeStr[encodeFDX], offset);
+  LOG_VRB("%s header start at: %lu", codeStr[encodeFDX], offset);
   headerPos = offset;
 
   uint32_t index = offset + 63;
@@ -309,18 +309,18 @@ static bool getTag() {
 static void showRawData(bool haveTag) {
   // show captured pulse lengths and decoding for debugging
   if (dbgVerbose) {
-    logPrint("%s", "------------------------------------------\n");
-    logPrint("pulses: %d\n", pulseIndex);
-    logPrint("slBoundary: %d\n", slBoundary);
-    logPrint("%s", "pulselen: ");
-    for (int i = 0; i < pulseIndex; i++) logPrint("%d/", pulses[i]);
-    logPrint("\n%s", "decoded: ");
-    for (int i = 0; i < captureIndex; i++) logPrint("%u", bitBuffer[i]);
+    LOG_RAW("%s", "------------------------------------------\n");
+    LOG_RAW("pulses: %d\n", pulseIndex);
+    LOG_RAW("slBoundary: %d\n", slBoundary);
+    LOG_RAW("%s", "pulselen: ");
+    for (int i = 0; i < pulseIndex; i++) LOG_RAW("%d/", pulses[i]);
+    LOG_RAW("\n%s", "decoded: ");
+    for (int i = 0; i < captureIndex; i++) LOG_RAW("%u", bitBuffer[i]);
     if (haveTag) {
-      logPrint("\n%s", "tag: ");
-      for (int i = 0; i < minLength; i++) logPrint("%u", bitBuffer[headerPos + i]);
+      LOG_RAW("\n%s", "tag: ");
+      for (int i = 0; i < minLength; i++) LOG_RAW("%u", bitBuffer[headerPos + i]);
     }
-    logPrint("%s", "\n------------------------------------------\n\n");
+    LOG_RAW("%s", "\n------------------------------------------\n\n");
   }
 } 
 
@@ -351,7 +351,7 @@ static void demodSim() {
   captured = true;
 }
 
-void rfidSetup() {
+bool appSetup() {
   // set encoding to FDX-B (true) or EM4100 (false)
   codeLength = (encodeFDX) ? 128 : 64; // FDX-B is 128 bits, EM4100 is 64 bits, 
   if (!rfidFreq) rfidFreq = (encodeFDX) ? 134.2 : 125.0; // default antenna clock in Hz
@@ -378,6 +378,8 @@ void rfidSetup() {
   updateLcd(false);
   LOG_INF("Detect tag type: %s", encodingStr);
   blinkLed();
+  appSetupDone = true;
+  return true;
 }
 
 void rfidRead() {

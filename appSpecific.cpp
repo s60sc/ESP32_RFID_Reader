@@ -54,8 +54,8 @@ bool updateAppStatus(const char* variable, const char* value, bool fromUser) {
   else if (!strcmp(variable, "rfidClock")) rfidClock = intVal;
   else if (!strcmp(variable, "rfidFreq")) rfidFreq = fltVal;
   else if (!strcmp(variable, "encodeFDX")) encodeFDX = (bool)intVal;
-  else if (!strcmp(variable, "I2Csda")) I2Csda = intVal;
-  else if (!strcmp(variable, "I2Cscl")) I2Cscl = intVal;
+  else if (!strcmp(variable, "I2Csda")) I2C0sda = intVal;
+  else if (!strcmp(variable, "I2Cscl")) I2C0scl = intVal;
   else if (!strcmp(variable, "clearPin")) clearPin = intVal;
   else if (!strcmp(variable, "ledPin")) ledPin = intVal;
   else if (!strcmp(variable, "resetTag")) {
@@ -81,7 +81,7 @@ void appSpecificWsHandler(const char* wsMsg) {
     case 'S':
       // status request
       buildJsonString(wsLen); // required config number
-      logPrint("%s\n", jsonBuff);
+      LOG_RAW("%s\n", jsonBuff);
     break;
     case 'U':
       // update or control request
@@ -98,10 +98,10 @@ void appSpecificWsHandler(const char* wsMsg) {
   }
 }
 
-void buildAppJsonString(bool filter) {
+char* buildAppJsonString(bool filter) {
   // build app specific part of json string
   char* p = jsonBuff + 1;
-  *p = 0;
+  return p;
 }
 
 esp_err_t appSpecificWebHandler(httpd_req_t *req, const char* variable, const char* value) {
@@ -121,7 +121,7 @@ bool appDataFiles() {
   return true;
 }
 
-void doAppPing() {}
+void doAppPing(bool timeSynced) {}
 
 void OTAprereq() {
   stopPing();

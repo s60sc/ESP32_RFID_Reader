@@ -14,7 +14,6 @@
 /*********************** Fixed defines leave as is ***********************/ 
 /** Do not change anything below here unless you know what you are doing **/
 
-#define STATIC_IP_OCTAL "143" // dev only
 #define DEBUG_MEM false // leave as false
 #define FLUSH_DELAY 0 // for debugging crashes
 #define DBG_ON false // esp debug output
@@ -24,7 +23,7 @@
 #define USE_IP6 false
  
 #define APP_NAME "ESP32_RFID" // max 15 chars
-#define APP_VER "2.3"
+#define APP_VER "2.4"
 
 #define HTTP_CLIENTS 2 // http, ws
 #define MAX_STREAMS 0
@@ -45,19 +44,17 @@
 #define WARN_ALLOC (16 * 1024) // low free max allocatable free heap block
 #define MAX_ALERT 1024
 
-#define INCLUDE_WEBDAV true   // webDav.cpp (WebDAV protocol)
 #define INCLUDE_I2C true      // periphsI2C.cpp (I2C device support)
 
 // set each I2C device to be used to true 
 #define USE_SSD1306 false
 #define USE_BMx280 false
-#define USE_MPU6050 false
-#define USE_MPU9250 false
+#define USE_MPU false
 #define USE_DS3231 false
 #define USE_LCD1602 true // set to false if not using LCD1602
 
 // to determine if newer data files need to be loaded
-#define CFG_VER 3
+#define CFG_VER 4
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3 
 #define SERVER_STACK_SIZE (1024 * 8)
@@ -79,6 +76,9 @@
 #define TGRAM_STACK_SIZE (1024 * 6)
 #define TELEM_STACK_SIZE (1024 * 4)
 #define UART_STACK_SIZE (1024 * 2)
+#define STATUS_STACK_SIZE (1024 * 4)
+#define CHECK_STACK_SIZE (1024 * 6)
+#define LED_STACK_SIZE (1024 * 2)
 
 // task priorities
 #define HTTP_PRI 5
@@ -88,12 +88,15 @@
 #define LOG_PRI 1
 #define UART_PRI 1
 #define BATT_PRI 1
+#define STATUS_PRI 1
+#define CHECK_PRI 1
+#define LED_PRI 1
 
+#define AUXILIARY
 
 /******************** Function declarations *******************/
 
 // global app specific functions
-void rfidSetup();
 void rfidRead();
 
 void blinkLed();
@@ -114,6 +117,8 @@ void lcdWriteCustom(uint8_t charLoc);
 void updateLcd(bool showTag);
 
 /******************** Global app declarations *******************/
+
+enum class DevStatus : uint8_t { READY, STARTING, FAILURE, Count };  // device status shown by LED
 
 extern const char* appConfig;
 
